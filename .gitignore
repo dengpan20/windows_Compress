@@ -1,0 +1,29 @@
+/target/
+/WinC-Setup.exe
+
+# Image-generation intermediates
+/assets/*-chroma.png
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and operating-system files
+.vscode/
+.idea/
+.vs/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+
+# Windows compiler/debug artifacts outside target/
+*.pdb
+*.ilk
+*.exp

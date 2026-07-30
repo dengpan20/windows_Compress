@@ -1,0 +1,11 @@
+WinC bundles 7-Zip 26.02 x64 (7z.exe and 7z.dll).
+
+7-Zip is free software. Most of the code is licensed under the GNU LGPL;
+some parts are licensed under the BSD 3-clause license. The 7-Zip source code,
+license information, and the corresponding release are available from:
+
+https://www.7-zip.org/download.html
+https://www.7-zip.org/faq.html
+
+This notice is provided with the WinC distribution in accordance with the
+7-Zip redistribution guidance.
