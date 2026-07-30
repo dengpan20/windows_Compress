@@ -27,6 +27,11 @@ const IDC_OK: usize = 1001;
 const IDC_CANCEL: usize = 1002;
 const IDC_PROGRESS_CANCEL: usize = 1100;
 const IDC_PROGRESS_LABEL: usize = 1101;
+const IDC_COMPRESS_FORMAT: usize = 1200;
+const IDC_COMPRESS_LEVEL: usize = 1201;
+const IDC_COMPRESS_PASSWORD: usize = 1202;
+const IDC_COMPRESS_START: usize = 1203;
+const IDC_COMPRESS_CANCEL: usize = 1204;
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -93,6 +98,7 @@ fn center_window(hwnd: HWND, width: i32, height: i32) {
     }
 }
 
+#[allow(clippy::manual_dangling_ptr)]
 fn app_icon(instance: HINSTANCE) -> HICON {
     unsafe { LoadIconW(Some(instance), PCWSTR(1usize as *const u16)).unwrap_or_default() }
 }
@@ -112,7 +118,7 @@ fn paint_static_text(wparam: WPARAM) -> LRESULT {
 
 fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let (archive, destination) = match parse_args(&args) {
+    let action = match parse_args(&args) {
         Ok(value) => value,
         Err(error) => {
             show_message("WinC", &error, MB_OK | MB_ICONERROR);
@@ -120,24 +126,44 @@ fn main() {
         }
     };
 
-    if !archive.is_file() {
-        show_message("WinC", "找不到指定的压缩包。", MB_OK | MB_ICONERROR);
-        return;
-    }
-
     let engine = match find_7z() {
         Some(path) => path,
         None => {
             show_message(
                 "WinC",
-                "未找到 7-Zip 解压引擎。\n\n请安装 7-Zip，或将 7z.exe / 7zz.exe 放到 WinC.exe 同目录。",
+                "未找到 7-Zip 引擎。\n\n请重新安装 WinC，或将 7z.exe 和 7z.dll 放到 WinC.exe 同目录。",
                 MB_OK | MB_ICONERROR,
             );
             return;
         }
     };
 
-    if let Err(error) = std::fs::create_dir_all(&destination) {
+    match action {
+        AppAction::Extract {
+            archive,
+            destination,
+        } => run_extract_flow(&engine, &archive, &destination),
+        AppAction::Compress { input } => run_compress_flow(&engine, &input),
+    }
+}
+
+enum AppAction {
+    Extract {
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    Compress {
+        input: PathBuf,
+    },
+}
+
+fn run_extract_flow(engine: &Path, archive: &Path, destination: &Path) {
+    if !archive.is_file() {
+        show_message("WinC", "找不到指定的压缩包。", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if let Err(error) = std::fs::create_dir_all(destination) {
         show_message(
             "WinC",
             &format!("无法创建目标目录：{error}"),
@@ -146,7 +172,7 @@ fn main() {
         return;
     }
 
-    match extract(&engine, &archive, &destination, None) {
+    match extract(engine, archive, destination, None) {
         Ok(()) => {
             show_message(
                 "WinC",
@@ -158,7 +184,7 @@ fn main() {
             show_message("WinC", "解压已取消。", MB_OK | MB_ICONINFORMATION);
         }
         Err(first_error) => {
-            let password = match password_dialog(&archive) {
+            let password = match password_dialog(archive) {
                 Some(value) if !value.is_empty() => value,
                 _ => {
                     show_message("WinC", &first_error.message, MB_OK | MB_ICONERROR);
@@ -166,7 +192,7 @@ fn main() {
                 }
             };
 
-            match extract(&engine, &archive, &destination, Some(&password)) {
+            match extract(engine, archive, destination, Some(&password)) {
                 Ok(()) => show_message(
                     "WinC",
                     &format!("解压完成。\n\n目标：{}", destination.display()),
@@ -181,29 +207,127 @@ fn main() {
     }
 }
 
-fn parse_args(args: &[OsString]) -> Result<(PathBuf, PathBuf), String> {
+fn parse_args(args: &[OsString]) -> Result<AppAction, String> {
     if args.len() < 2 {
-        return Err("请从资源管理器右键菜单选择“WinC：解压到此处”。".to_string());
+        return Err("请从资源管理器右键菜单选择 WinC 操作。".to_string());
     }
 
     let mode = args[0].to_string_lossy();
+    let input = PathBuf::from(&args[1]);
+    if mode == "--compress" {
+        return Ok(AppAction::Compress { input });
+    }
     if mode != "--extract-here" && mode != "--extract-folder" {
         return Err("未知命令。".to_string());
     }
 
-    let archive = PathBuf::from(&args[1]);
-    let parent = archive
+    let parent = input
         .parent()
         .map(Path::to_path_buf)
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
 
     let destination = if mode == "--extract-folder" {
-        parent.join(archive.file_stem().unwrap_or_default())
+        parent.join(input.file_stem().unwrap_or_default())
     } else {
         parent
     };
-    Ok((archive, destination))
+    Ok(AppAction::Extract {
+        archive: input,
+        destination,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveFormat {
+    SevenZip,
+    Zip,
+}
+
+impl ArchiveFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::SevenZip => "7z",
+            Self::Zip => "zip",
+        }
+    }
+
+    fn type_argument(self) -> &'static str {
+        match self {
+            Self::SevenZip => "-t7z",
+            Self::Zip => "-tzip",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CompressionLevel {
+    Fast,
+    Normal,
+    Maximum,
+}
+
+impl CompressionLevel {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Fast => "-mx=1",
+            Self::Normal => "-mx=5",
+            Self::Maximum => "-mx=9",
+        }
+    }
+}
+
+struct CompressOptions {
+    format: ArchiveFormat,
+    level: CompressionLevel,
+    password: String,
+}
+
+fn run_compress_flow(engine: &Path, input: &Path) {
+    if !input.exists() {
+        show_message("WinC", "找不到要压缩的文件或文件夹。", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    let Some(options) = compress_dialog(input) else {
+        return;
+    };
+    let output = unique_archive_path(input, options.format);
+    match compress(engine, input, &output, &options) {
+        Ok(()) => show_message(
+            "WinC",
+            &format!("压缩完成。\n\n文件：{}", output.display()),
+            MB_OK | MB_ICONINFORMATION,
+        ),
+        Err(error) if error.cancelled => {
+            show_message("WinC", "压缩已取消。", MB_OK | MB_ICONINFORMATION)
+        }
+        Err(error) => show_message("WinC", &error.message, MB_OK | MB_ICONERROR),
+    }
+}
+
+fn unique_archive_path(input: &Path, format: ArchiveFormat) -> PathBuf {
+    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+    let base = if input.is_dir() {
+        input.file_name()
+    } else {
+        input.file_stem()
+    }
+    .filter(|name| !name.is_empty())
+    .unwrap_or_else(|| std::ffi::OsStr::new("archive"))
+    .to_string_lossy();
+    let extension = format.extension();
+    let first = parent.join(format!("{base}.{extension}"));
+    if !first.exists() {
+        return first;
+    }
+    for index in 1..10_000 {
+        let candidate = parent.join(format!("{base} ({index}).{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{base}-new.{extension}"))
 }
 
 fn find_7z() -> Option<PathBuf> {
@@ -248,7 +372,13 @@ fn find_7z() -> Option<PathBuf> {
     None
 }
 
-struct ExtractError {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperationKind {
+    Extract,
+    Compress,
+}
+
+struct TaskError {
     message: String,
     cancelled: bool,
 }
@@ -258,7 +388,7 @@ fn extract(
     archive: &Path,
     destination: &Path,
     password: Option<&str>,
-) -> Result<(), ExtractError> {
+) -> Result<(), TaskError> {
     let mut command = Command::new(engine);
     command
         .arg("x")
@@ -270,6 +400,60 @@ fn extract(
         // short-lived child process and is never written to disk.
         command.arg(format!("-p{password}"));
     }
+    run_7z_command(
+        command,
+        archive,
+        OperationKind::Extract,
+        "解压失败。压缩包可能需要密码，或文件已损坏。",
+    )
+}
+
+fn compress(
+    engine: &Path,
+    input: &Path,
+    output: &Path,
+    options: &CompressOptions,
+) -> Result<(), TaskError> {
+    let mut command = Command::new(engine);
+    command
+        .arg("a")
+        .arg(options.format.type_argument())
+        .arg(options.level.argument())
+        .arg(output)
+        .args(["-y", "-sccUTF-8", "-bsp1"]);
+
+    if !options.password.is_empty() {
+        command.arg(format!("-p{}", options.password));
+        match options.format {
+            ArchiveFormat::SevenZip => {
+                command.arg("-mhe=on");
+            }
+            ArchiveFormat::Zip => {
+                command.arg("-mem=AES256");
+            }
+        }
+    }
+
+    if let (Some(parent), Some(name)) = (input.parent(), input.file_name()) {
+        command.current_dir(parent).arg(name);
+    } else {
+        command.arg(input);
+    }
+
+    run_7z_command(
+        command,
+        input,
+        OperationKind::Compress,
+        "创建压缩包失败。请检查目标目录权限和可用磁盘空间。",
+    )
+}
+
+fn run_7z_command(
+    mut command: Command,
+    subject: &Path,
+    kind: OperationKind,
+    fallback_error: &str,
+) -> Result<(), TaskError> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -280,7 +464,7 @@ fn extract(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| ExtractError {
+    let mut child = command.spawn().map_err(|error| TaskError {
         message: format!("无法启动 7-Zip：{error}"),
         cancelled: false,
     })?;
@@ -289,7 +473,7 @@ fn extract(
     let (sender, receiver) = mpsc::channel();
     let stdout_thread = spawn_output_reader(stdout, sender.clone(), false);
     let stderr_thread = spawn_output_reader(stderr, sender, true);
-    let mut progress = ProgressDialog::new(archive);
+    let mut progress = ProgressDialog::new(subject, kind);
     let (status, cancelled, stderr_text) = progress.run(&mut child, &receiver);
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
@@ -297,11 +481,11 @@ fn extract(
         return Ok(());
     }
 
-    Err(ExtractError {
+    Err(TaskError {
         message: if stderr_text.is_empty() {
-            "解压失败。压缩包可能需要密码，或文件已损坏。".to_string()
+            fallback_error.to_string()
         } else {
-            format!("解压失败：\n{stderr_text}")
+            format!("任务失败：\n{stderr_text}")
         },
         cancelled,
     })
@@ -346,6 +530,7 @@ struct ProgressState {
     regular_font: HFONT,
     title_font: HFONT,
     archive_name: String,
+    kind: OperationKind,
     cancelled: bool,
 }
 
@@ -353,10 +538,11 @@ struct ProgressDialog {
     hwnd: HWND,
     state: Box<ProgressState>,
     started: Instant,
+    kind: OperationKind,
 }
 
 impl ProgressDialog {
-    fn new(archive: &Path) -> Self {
+    fn new(subject: &Path, kind: OperationKind) -> Self {
         let class_name = wide("WinCProgressDialog");
         let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let window_class = WNDCLASSW {
@@ -373,7 +559,7 @@ impl ProgressDialog {
             InitCommonControls();
         }
 
-        let filename = archive
+        let filename = subject
             .file_name()
             .map(|name| name.to_string_lossy())
             .unwrap_or_else(|| std::borrow::Cow::Borrowed("压缩包"));
@@ -383,10 +569,16 @@ impl ProgressDialog {
             regular_font: HFONT::default(),
             title_font: HFONT::default(),
             archive_name: filename.to_string(),
+            kind,
             cancelled: false,
         });
         let state_ptr = &mut *state as *mut ProgressState;
-        let title = wide(&format!("WinC - 正在解压：{filename}"));
+        let verb = if kind == OperationKind::Extract {
+            "正在解压"
+        } else {
+            "正在压缩"
+        };
+        let title = wide(&format!("WinC - {verb}：{filename}"));
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -413,6 +605,7 @@ impl ProgressDialog {
             hwnd,
             state,
             started: Instant::now(),
+            kind,
         }
     }
 
@@ -475,15 +668,20 @@ impl ProgressDialog {
     }
 
     fn update(&self, percent: u32, cancelled: bool) {
+        let action = if self.kind == OperationKind::Extract {
+            "解压"
+        } else {
+            "压缩"
+        };
         let status = if cancelled {
-            "正在取消解压，请稍候…".to_string()
+            format!("正在取消{action}，请稍候…")
         } else if percent == 0 {
-            "正在扫描文件并准备解压…".to_string()
+            format!("正在扫描文件并准备{action}…")
         } else if percent < 100 {
             let elapsed = self.started.elapsed();
             let remaining = elapsed.mul_f64((100 - percent) as f64 / percent as f64);
             format!(
-                "正在解压… {}%    预计剩余 {}",
+                "正在{action}… {}%    预计剩余 {}",
                 percent,
                 format_duration(remaining)
             )
@@ -536,9 +734,17 @@ unsafe extern "system" fn progress_wnd_proc(
             let state = &mut *(create.lpCreateParams as *mut ProgressState);
             state.regular_font = create_ui_font(16, false);
             state.title_font = create_ui_font(22, true);
-            let headline = wide("正在解压文件");
+            let headline = wide(if state.kind == OperationKind::Extract {
+                "正在解压文件"
+            } else {
+                "正在创建压缩包"
+            });
             let filename = wide(&state.archive_name);
-            let status = wide("正在扫描文件并准备解压…");
+            let status = wide(if state.kind == OperationKind::Extract {
+                "正在扫描文件并准备解压…"
+            } else {
+                "正在扫描文件并准备压缩…"
+            });
             let cancel = wide("取消");
             let instance = GetModuleHandleW(None).unwrap_or_default();
             let headline_hwnd = CreateWindowExW(
@@ -631,7 +837,7 @@ unsafe extern "system" fn progress_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as usize;
+            let id = wparam.0 & 0xffff;
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ProgressState;
             if id == IDC_PROGRESS_CANCEL && !state_ptr.is_null() {
                 (*state_ptr).cancelled = true;
@@ -791,7 +997,7 @@ unsafe extern "system" fn password_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as usize;
+            let id = wparam.0 & 0xffff;
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PasswordState;
             if !state_ptr.is_null() && (id == IDC_OK || id == IDC_CANCEL) {
                 let state = &mut *state_ptr;
@@ -902,9 +1108,403 @@ fn password_dialog(archive: &Path) -> Option<String> {
     Some(state.password)
 }
 
+struct CompressDialogState {
+    format_combo: HWND,
+    level_combo: HWND,
+    password_edit: HWND,
+    regular_font: HFONT,
+    title_font: HFONT,
+    input_name: String,
+    options: Option<CompressOptions>,
+    done: bool,
+    cancelled: bool,
+}
+
+unsafe extern "system" fn compress_wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = &mut *(create.lpCreateParams as *mut CompressDialogState);
+            state.regular_font = create_ui_font(16, false);
+            state.title_font = create_ui_font(22, true);
+
+            let headline = wide("创建压缩包");
+            let filename = wide(&state.input_name);
+            let format_label = wide("压缩格式");
+            let level_label = wide("压缩级别");
+            let password_label = wide("密码（可选）");
+            let password_cue = wide("不填写则不加密");
+            let note = wide("输出文件保存在原文件旁；重名时会自动添加序号。");
+            let start = wide("开始压缩");
+            let cancel = wide("取消");
+            let format_7z = wide("7Z（压缩率高）");
+            let format_zip = wide("ZIP（兼容性好）");
+            let level_fast = wide("快速");
+            let level_normal = wide("标准（推荐）");
+            let level_maximum = wide("最高");
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+
+            let headline_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(headline.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                22,
+                18,
+                460,
+                30,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let filename_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(filename.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS.0),
+                22,
+                52,
+                460,
+                22,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let format_label_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(format_label.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                22,
+                88,
+                220,
+                22,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let level_label_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(level_label.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                266,
+                88,
+                220,
+                22,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let format_combo = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("COMBOBOX"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                22,
+                112,
+                220,
+                180,
+                Some(hwnd),
+                Some(HMENU(IDC_COMPRESS_FORMAT as *mut c_void)),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let level_combo = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("COMBOBOX"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                266,
+                112,
+                220,
+                180,
+                Some(hwnd),
+                Some(HMENU(IDC_COMPRESS_LEVEL as *mut c_void)),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let password_label_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(password_label.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                22,
+                158,
+                220,
+                22,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let password_edit = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(ES_PASSWORD as u32)
+                    | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                22,
+                182,
+                464,
+                32,
+                Some(hwnd),
+                Some(HMENU(IDC_COMPRESS_PASSWORD as *mut c_void)),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let note_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(note.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                22,
+                226,
+                464,
+                22,
+                Some(hwnd),
+                None,
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let start_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(start.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                276,
+                268,
+                120,
+                32,
+                Some(hwnd),
+                Some(HMENU(IDC_COMPRESS_START as *mut c_void)),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+            let cancel_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(cancel.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                406,
+                268,
+                80,
+                32,
+                Some(hwnd),
+                Some(HMENU(IDC_COMPRESS_CANCEL as *mut c_void)),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .unwrap_or_default();
+
+            for control in [
+                filename_hwnd,
+                format_label_hwnd,
+                level_label_hwnd,
+                format_combo,
+                level_combo,
+                password_label_hwnd,
+                password_edit,
+                note_hwnd,
+                start_hwnd,
+                cancel_hwnd,
+            ] {
+                set_control_font(control, state.regular_font);
+            }
+            set_control_font(headline_hwnd, state.title_font);
+
+            for item in [&format_7z, &format_zip] {
+                let _ = SendMessageW(
+                    format_combo,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(item.as_ptr() as isize)),
+                );
+            }
+            for item in [&level_fast, &level_normal, &level_maximum] {
+                let _ = SendMessageW(
+                    level_combo,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(item.as_ptr() as isize)),
+                );
+            }
+            let _ = SendMessageW(format_combo, CB_SETCURSEL, Some(WPARAM(0)), None);
+            let _ = SendMessageW(level_combo, CB_SETCURSEL, Some(WPARAM(1)), None);
+            let _ = SendMessageW(
+                password_edit,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(password_cue.as_ptr() as isize)),
+            );
+
+            state.format_combo = format_combo;
+            state.level_combo = level_combo;
+            state.password_edit = password_edit;
+            let _ = SetFocus(Some(format_combo));
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CompressDialogState;
+            if state_ptr.is_null() {
+                return LRESULT(0);
+            }
+            let state = &mut *state_ptr;
+            if id == IDC_COMPRESS_START {
+                let format_index = SendMessageW(state.format_combo, CB_GETCURSEL, None, None).0;
+                let level_index = SendMessageW(state.level_combo, CB_GETCURSEL, None, None).0;
+                let length = GetWindowTextLengthW(state.password_edit) as usize;
+                let mut buffer = vec![0u16; length + 1];
+                GetWindowTextW(state.password_edit, &mut buffer);
+                state.options = Some(CompressOptions {
+                    format: if format_index == 1 {
+                        ArchiveFormat::Zip
+                    } else {
+                        ArchiveFormat::SevenZip
+                    },
+                    level: match level_index {
+                        0 => CompressionLevel::Fast,
+                        2 => CompressionLevel::Maximum,
+                        _ => CompressionLevel::Normal,
+                    },
+                    password: String::from_utf16_lossy(&buffer[..length]),
+                });
+                state.done = true;
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            if id == IDC_COMPRESS_CANCEL {
+                state.cancelled = true;
+                state.done = true;
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => paint_static_text(wparam),
+        WM_CLOSE => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CompressDialogState;
+            if !state_ptr.is_null() {
+                (*state_ptr).cancelled = true;
+                (*state_ptr).done = true;
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+fn compress_dialog(input: &Path) -> Option<CompressOptions> {
+    let class_name = wide("WinCCompressDialog");
+    let instance = unsafe { GetModuleHandleW(None).ok()? };
+    let window_class = WNDCLASSW {
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).ok()? },
+        hInstance: HINSTANCE(instance.0),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        lpfnWndProc: Some(compress_wnd_proc),
+        hIcon: app_icon(HINSTANCE(instance.0)),
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&window_class);
+    }
+
+    let mut state = Box::new(CompressDialogState {
+        format_combo: HWND::default(),
+        level_combo: HWND::default(),
+        password_edit: HWND::default(),
+        regular_font: HFONT::default(),
+        title_font: HFONT::default(),
+        input_name: input
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+        options: None,
+        done: false,
+        cancelled: false,
+    });
+    let state_ptr = &mut *state as *mut CompressDialogState;
+    let caption = wide("WinC - 创建压缩包");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            530,
+            350,
+            None,
+            None,
+            Some(HINSTANCE(instance.0)),
+            Some(state_ptr as *const _),
+        )
+        .ok()?
+    };
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        center_window(hwnd, 530, 350);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).into() {
+            if !IsDialogMessageW(hwnd, &message).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if state.done {
+                break;
+            }
+        }
+    }
+    if state.cancelled {
+        None
+    } else {
+        state.options
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_duration, parse_args, parse_progress};
+    use super::{format_duration, parse_args, parse_progress, AppAction};
     use std::ffi::OsString;
     use std::time::Duration;
 
@@ -914,8 +1514,12 @@ mod tests {
             OsString::from("--extract-here"),
             OsString::from(r"C:\tmp\demo.zip"),
         ];
-        let (_, destination) = parse_args(&args).unwrap();
-        assert_eq!(destination, std::path::PathBuf::from(r"C:\tmp"));
+        match parse_args(&args).unwrap() {
+            AppAction::Extract { destination, .. } => {
+                assert_eq!(destination, std::path::PathBuf::from(r"C:\tmp"));
+            }
+            AppAction::Compress { .. } => panic!("expected extract action"),
+        }
     }
 
     #[test]
@@ -924,8 +1528,26 @@ mod tests {
             OsString::from("--extract-folder"),
             OsString::from(r"C:\tmp\demo.zip"),
         ];
-        let (_, destination) = parse_args(&args).unwrap();
-        assert_eq!(destination, std::path::PathBuf::from(r"C:\tmp\demo"));
+        match parse_args(&args).unwrap() {
+            AppAction::Extract { destination, .. } => {
+                assert_eq!(destination, std::path::PathBuf::from(r"C:\tmp\demo"));
+            }
+            AppAction::Compress { .. } => panic!("expected extract action"),
+        }
+    }
+
+    #[test]
+    fn parses_compress_action() {
+        let args = vec![
+            OsString::from("--compress"),
+            OsString::from(r"C:\tmp\reports"),
+        ];
+        match parse_args(&args).unwrap() {
+            AppAction::Compress { input } => {
+                assert_eq!(input, std::path::PathBuf::from(r"C:\tmp\reports"));
+            }
+            AppAction::Extract { .. } => panic!("expected compress action"),
+        }
     }
 
     #[test]

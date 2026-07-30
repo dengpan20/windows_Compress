@@ -2,7 +2,7 @@
 name = "winc"
 version = "0.1.0"
 edition = "2021"
-description = "A fast Windows Explorer archive extractor"
+description = "A fast Windows archive compression and extraction utility"
 license = "MIT"
 
 [dependencies]

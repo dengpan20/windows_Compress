@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::PCWSTR;
@@ -76,7 +76,7 @@ fn app_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(local).join("WinC"))
 }
 
-fn register_shell_menu(app: &PathBuf) -> Result<(), String> {
+fn register_shell_menu(app: &Path) -> Result<(), String> {
     let classes = RegKey::predef(HKEY_CURRENT_USER);
     let base = classes
         .create_subkey(r"Software\Classes\*\shell")
@@ -90,6 +90,7 @@ fn register_shell_menu(app: &PathBuf) -> Result<(), String> {
             "WinC：解压到文件夹",
             "--extract-folder",
         ),
+        ("WinC.Compress", "WinC：添加到压缩包…", "--compress"),
     ];
     for (key_name, label, mode) in entries {
         let (key, _) = base
@@ -107,10 +108,30 @@ fn register_shell_menu(app: &PathBuf) -> Result<(), String> {
             .set_value("", &command_line)
             .map_err(|error| format!("无法设置菜单命令：{error}"))?;
     }
+
+    let directory_base = classes
+        .create_subkey(r"Software\Classes\Directory\shell")
+        .map_err(|error| format!("无法打开文件夹右键菜单：{error}"))?
+        .0;
+    let (directory_key, _) = directory_base
+        .create_subkey("WinC.Compress")
+        .map_err(|error| format!("无法注册文件夹压缩菜单：{error}"))?;
+    directory_key
+        .set_value("", &"WinC：添加到压缩包…")
+        .map_err(|error| format!("无法设置文件夹菜单名称：{error}"))?;
+    directory_key
+        .set_value("Icon", &app.to_string_lossy().to_string())
+        .map_err(|error| format!("无法设置文件夹菜单图标：{error}"))?;
+    let (directory_command, _) = directory_key
+        .create_subkey("command")
+        .map_err(|error| format!("无法创建文件夹菜单命令：{error}"))?;
+    directory_command
+        .set_value("", &format!("\"{}\" --compress \"%1\"", app.display()))
+        .map_err(|error| format!("无法设置文件夹菜单命令：{error}"))?;
     Ok(())
 }
 
-fn register_uninstaller(uninstaller: &PathBuf) -> Result<(), String> {
+fn register_uninstaller(uninstaller: &Path) -> Result<(), String> {
     let classes = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = classes
         .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinC")
@@ -132,6 +153,8 @@ fn uninstall_app() -> Result<(), String> {
     for key in [
         r"Software\Classes\*\shell\WinC.ExtractHere",
         r"Software\Classes\*\shell\WinC.ExtractFolder",
+        r"Software\Classes\*\shell\WinC.Compress",
+        r"Software\Classes\Directory\shell\WinC.Compress",
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinC",
     ] {
         let _ = classes.delete_subkey_all(key);
